@@ -45,6 +45,9 @@ function scanForTravelCards() {
   // Emails without Gmail smart cards (raw Amtrak receipt only)
   scanForAmtrakReceipts();
 
+  // United confirmation / flight.ics → ICS-style calendar events
+  scanForUnitedFlights();
+
   // Hotel cancellation deadline → all-day reminder event
   scanForHotelCancellationDeadlines();
 }
@@ -351,7 +354,20 @@ function isHotelCard(card) {
   return false;
 }
 
-function handleAddToCalendar(card) {
+async function handleAddToCalendar(card) {
+  if (!isHotelCard(card) && isUnitedThread(card)) {
+    try {
+      const events = await getUnitedEventsForThread(card);
+      const match = matchUnitedEventToCard(events, card) || events[0];
+      if (match) {
+        openGoogleCalendarEvent(match);
+        return;
+      }
+    } catch (e) {
+      log("united parse failed", e);
+    }
+  }
+
   const title = extractTitle(card);
   const inferredYear = inferYearFromEmailContext(card);
   const details = extractDetails(card);
@@ -744,12 +760,23 @@ function formatForGCalAllDay(date) {
   return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`;
 }
 
-function openGoogleCalendarEvent({ title, start, end, location, details, allDay }) {
+function openGoogleCalendarEvent({
+  title,
+  start,
+  end,
+  location,
+  details,
+  allDay,
+  dateStamp,
+  timeZone
+}) {
   const url = new URL("https://calendar.google.com/calendar/render");
   url.searchParams.set("action", "TEMPLATE");
   url.searchParams.set("text", title);
 
-  if (allDay) {
+  if (dateStamp) {
+    url.searchParams.set("dates", dateStamp);
+  } else if (allDay) {
     // All-day events use exclusive end date (next day)
     const endExclusive = new Date(end.getTime());
     endExclusive.setDate(endExclusive.getDate() + 1);
@@ -764,10 +791,610 @@ function openGoogleCalendarEvent({ title, start, end, location, details, allDay 
     );
   }
 
+  if (timeZone) url.searchParams.set("ctz", timeZone);
   if (location) url.searchParams.set("location", location);
   if (details) url.searchParams.set("details", details);
 
   window.open(url.toString(), "_blank", "noopener");
+}
+
+function getThreadRoot(el) {
+  return (
+    el?.closest?.("[role='main']") ||
+    document.querySelector("[role='main']") ||
+    document.body
+  );
+}
+
+function isUnitedThread(el) {
+  const root = getThreadRoot(el);
+  const text = `${root.querySelector("h2.hP")?.textContent || ""} ${
+    root.textContent || ""
+  }`;
+  return (
+    /united\.com/i.test(text) ||
+    /united airlines/i.test(text) ||
+    /mileageplus/i.test(text) ||
+    /flight\.ics/i.test(text)
+  );
+}
+
+function scanForUnitedFlights() {
+  if (document.querySelector("div.mNKakd[data-card-id]")) return;
+
+  const bodies = document.querySelectorAll(".a3s");
+  bodies.forEach(body => {
+    if (!isUnitedThread(body)) return;
+
+    const host = findReceiptButtonHost(body);
+    if (!host || host.querySelector("." + BUTTON_CLASS + "[data-united-flight]")) {
+      return;
+    }
+
+    const placeholder = createAddButton(async () => {
+      const events = await getUnitedEventsForThread(body);
+      if (!events.length) {
+        alert("Could not parse this United flight.");
+        return;
+      }
+      openGoogleCalendarEvent(events[0]);
+    });
+    placeholder.setAttribute("data-united-flight", "1");
+    host.appendChild(placeholder);
+
+    getUnitedEventsForThread(body)
+      .then(events => {
+        if (!events.length) {
+          placeholder.remove();
+          return;
+        }
+        if (events.length === 1) return;
+        placeholder.remove();
+        events.forEach((event, i) => {
+          const flight = (event.title.match(/Flight\s+([A-Z0-9]+\s+\d+)/i) || [])[1];
+          const label = flight
+            ? `Add to Calendar (${flight})`
+            : `Add to Calendar (${i + 1})`;
+          const btn = createAddButton(() => openGoogleCalendarEvent(event), label);
+          btn.setAttribute("data-united-flight", "1");
+          host.appendChild(btn);
+        });
+      })
+      .catch(e => {
+        log("united scan failed", e);
+      });
+  });
+}
+
+const unitedEventCache = new Map();
+
+async function getUnitedEventsForThread(el) {
+  const root = getThreadRoot(el);
+  const cacheKey =
+    root.querySelector("h2.hP")?.textContent ||
+    root.querySelector(".a3s")?.innerText?.slice(0, 200) ||
+    "united";
+  if (unitedEventCache.has(cacheKey)) return unitedEventCache.get(cacheKey);
+
+  const pending = (async () => {
+    const fromIcs = await loadUnitedEventsFromIcs(root);
+    if (fromIcs.length) return fromIcs;
+    return parseUnitedEventsFromEmail(root);
+  })();
+
+  unitedEventCache.set(cacheKey, pending);
+  try {
+    const events = await pending;
+    if (events.length) {
+      unitedEventCache.set(cacheKey, Promise.resolve(events));
+    } else {
+      unitedEventCache.delete(cacheKey);
+    }
+    return events;
+  } catch (e) {
+    unitedEventCache.delete(cacheKey);
+    throw e;
+  }
+}
+
+function findIcsUrls(root) {
+  const urls = [];
+  const seen = new Set();
+
+  const add = href => {
+    if (!href || seen.has(href)) return;
+    seen.add(href);
+    urls.push(href);
+  };
+
+  root.querySelectorAll("[download_url]").forEach(el => {
+    const raw = el.getAttribute("download_url") || "";
+    if (!/\.ics\b|text\/calendar|application\/ics/i.test(raw)) return;
+    const m = raw.match(/https?:\/\/\S+/);
+    if (m) add(m[0]);
+  });
+
+  root.querySelectorAll("a[href]").forEach(a => {
+    const href = a.href || "";
+    const label = `${a.textContent || ""} ${a.getAttribute("download") || ""}`;
+    if (/\.ics\b/i.test(label) || (/\.ics\b/i.test(href) && href.includes("view=att"))) {
+      add(href);
+    }
+    if (/view=att/i.test(href) && /\.ics\b/i.test(label)) add(href);
+  });
+
+  root.querySelectorAll(".aV3, .aZo").forEach(el => {
+    if (!/\.ics\b/i.test(el.textContent || "")) return;
+    const a = el.closest("a[href]") || el.parentElement?.querySelector("a[href]");
+    if (a?.href) add(a.href);
+    const chip = el.closest("[download_url]");
+    const raw = chip?.getAttribute("download_url") || "";
+    const m = raw.match(/https?:\/\/\S+/);
+    if (m) add(m[0]);
+  });
+
+  return urls;
+}
+
+async function loadUnitedEventsFromIcs(root) {
+  const urls = findIcsUrls(root);
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { credentials: "include" });
+      const text = await res.text();
+      if (!/BEGIN:VCALENDAR/i.test(text)) continue;
+      const events = parseIcsEvents(text);
+      if (events.length) {
+        log("parsed united ics events", events.length);
+        return events;
+      }
+    } catch (e) {
+      log("ics fetch failed", url, e);
+    }
+  }
+  return [];
+}
+
+function unfoldIcs(text) {
+  return String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\n[ \t]/g, "");
+}
+
+function unescapeIcs(value) {
+  return String(value || "")
+    .replace(/\\n/gi, "\n")
+    .replace(/\\,/g, ",")
+    .replace(/\\;/g, ";")
+    .replace(/\\\\/g, "\\");
+}
+
+function icsProperty(block, name) {
+  const re = new RegExp(`^${name}(;[^:]*)?:(.*)$`, "mi");
+  const m = block.match(re);
+  if (!m) return null;
+  return {
+    params: m[1] || "",
+    value: unescapeIcs(m[2] || "").trim()
+  };
+}
+
+function parseIcsDateValue(prop) {
+  if (!prop) return null;
+  const tz =
+    (prop.params.match(/TZID=([^;]+)/i) || [])[1]?.replace(/^"|"$/g, "") || null;
+  const raw = prop.value.replace(/\s+/g, "");
+  const utc = /Z$/i.test(raw);
+  const m = raw.match(
+    /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?)?Z?$/
+  );
+  if (!m) return null;
+  const stamp = raw.toUpperCase().replace(/Z$/, utc ? "Z" : "");
+  const date = utc
+    ? new Date(
+        Date.UTC(
+          Number(m[1]),
+          Number(m[2]) - 1,
+          Number(m[3]),
+          Number(m[4] || 0),
+          Number(m[5] || 0),
+          Number(m[6] || 0)
+        )
+      )
+    : new Date(
+        Number(m[1]),
+        Number(m[2]) - 1,
+        Number(m[3]),
+        Number(m[4] || 0),
+        Number(m[5] || 0),
+        Number(m[6] || 0)
+      );
+  return { stamp, tz, utc, date };
+}
+
+function parseIcsEvents(text) {
+  const unfolded = unfoldIcs(text);
+  const chunks = unfolded.split(/BEGIN:VEVENT/i);
+  const events = [];
+  for (const chunk of chunks.slice(1)) {
+    const block = chunk.split(/END:VEVENT/i)[0];
+    const summary = icsProperty(block, "SUMMARY")?.value;
+    const location = icsProperty(block, "LOCATION")?.value || "";
+    const details = icsProperty(block, "DESCRIPTION")?.value || "";
+    const start = parseIcsDateValue(icsProperty(block, "DTSTART"));
+    const end = parseIcsDateValue(icsProperty(block, "DTEND"));
+    if (!summary || !start || !end) continue;
+    events.push({
+      title: summary,
+      location,
+      details,
+      start: start.date,
+      end: end.date,
+      dateStamp: `${start.stamp}/${end.stamp}`,
+      timeZone: start.utc ? null : start.tz
+    });
+  }
+  return events;
+}
+
+function matchUnitedEventToCard(events, card) {
+  if (!events?.length) return null;
+  if (events.length === 1) return events[0];
+  const title = extractTitle(card) || "";
+  const when = extractWhenLineText(card) || "";
+  const hay = normalizeSpaces(`${title} ${when}`).toLowerCase();
+  return (
+    events.find(event => {
+      const codes = (event.title.match(/\b[A-Z]{3}\b/g) || []).map(c =>
+        c.toLowerCase()
+      );
+      const cities = parseTitleCities(title);
+      if (cities?.from && event.title.toLowerCase().includes(cities.from.toLowerCase())) {
+        return true;
+      }
+      return codes.some(code => hay.includes(code));
+    }) || events[0]
+  );
+}
+
+function parseUnitedEventsFromEmail(root) {
+  const bodies = Array.from(root.querySelectorAll(".a3s"));
+  const html = bodies.map(b => b.innerHTML || "").join("\n");
+  const text = normalizeSpaces(
+    bodies.map(b => b.innerText || b.textContent || "").join("\n") ||
+      root.innerText ||
+      ""
+  );
+  if (!text) return [];
+
+  const confirmation =
+    (text.match(/Confirmation(?:\s+number)?\s*[:#]?\s*([A-Z0-9]{5,8})/i) ||
+      [])[1] ||
+    (text.match(/\birPNR=([A-Z0-9]{5,8})/i) || [])[1] ||
+    "";
+
+  const manageUrl = extractUnitedManageUrl(root, html);
+  const checkInUrl = extractUnitedCheckInUrl(html, text, confirmation);
+  const travelers = extractUnitedTravelers(text);
+  const fareClass =
+    (text.match(/Fare(?:\s+class)?\s*[:.]?\s*([A-Za-z][A-Za-z ]{0,40}?)(?:\s+Meal|\s+Travelers|$)/i) ||
+      [])[1]?.trim() || "Economy";
+  const meal =
+    (text.match(/Meal\s*[:.]?\s*(.+?)(?:\s+Travelers|\s+This information|$)/i) ||
+      [])[1]?.trim() || "Check with operating airline";
+
+  const flights = extractUnitedFlightSegments(text, html);
+  if (!flights.length) return [];
+
+  return flights.map(flight =>
+    buildUnitedCalendarEvent({
+      ...flight,
+      confirmation,
+      manageUrl,
+      checkInUrl,
+      travelers,
+      fareClass,
+      meal
+    })
+  );
+}
+
+function extractUnitedManageUrl(root, html) {
+  const anchors = Array.from(root.querySelectorAll("a[href]"));
+  const fromA = anchors
+    .map(a => a.href)
+    .find(href => /manageRes|tripDetails|view.?trip/i.test(href || ""));
+  if (fromA) return fromA.replace(/^https:\/\/www\.google\.com\/url\?q=/, "").split("&")[0];
+  const m = String(html || "").match(
+    /https?:\/\/(?:www\.)?united\.com\/[^"'\\\s]+manageRes[^"'\\\s]*/i
+  );
+  return m ? decodeHtml(m[0]) : "";
+}
+
+function extractUnitedCheckInUrl(html, text, confirmation) {
+  const m = `${html} ${text}`.match(
+    /https?:\/\/(?:www\.)?united\.com\/travel\/checkin\/[^"'\\\s]+/i
+  );
+  if (m) return decodeHtml(m[0]);
+  const lastName = (extractUnitedTravelers(text).split(/\s+/).pop() || "").replace(
+    /[^A-Za-z]/g,
+    ""
+  );
+  if (!confirmation) return "";
+  const url = new URL("https://www.united.com/travel/checkin/quickstart.aspx");
+  url.searchParams.set("irPNR", confirmation);
+  if (lastName) url.searchParams.set("LastName", lastName.toUpperCase());
+  url.searchParams.set("LangCode", "en-us");
+  return url.toString();
+}
+
+function extractUnitedTravelers(text) {
+  const m = text.match(/Travelers?\s*[:.]?\s*([A-Z][A-Z '.-]+)/i);
+  return m ? normalizeSpaces(m[1]).toUpperCase() : "";
+}
+
+function decodeHtml(s) {
+  return String(s || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+}
+
+function extractUnitedFlightSegments(text, html) {
+  const combined = normalizeSpaces(`${text} ${decodeHtml(html || "")}`);
+  const segments = [];
+
+  const detailed = [
+    ...combined.matchAll(
+      /Flight\s*:\s*([A-Z]{2})\s*(\d{1,4})\s+([A-Za-z][A-Za-z0-9 ./-]*?)\s+Depart\s*:\s*([A-Z]{3})\s*-\s*(.+?)\s+on\s+(.+?)\s+at\s+(\d{1,2}:\d{2}\s*(?:AM|PM)?)\s+Arrive\s*:\s*([A-Z]{3})\s*-\s*(.+?)\s+on\s+(.+?)\s+at\s+(\d{1,2}:\d{2}\s*(?:AM|PM)?)/gi
+    )
+  ];
+  for (const m of detailed) {
+    segments.push({
+      marketingCarrier: m[1].toUpperCase(),
+      flightNumber: m[2],
+      airlineName: normalizeSpaces(m[3]),
+      fromCode: m[4].toUpperCase(),
+      fromCity: cleanUnitedCity(m[5]),
+      departWhen: m[6],
+      departClock: m[7],
+      toCode: m[8].toUpperCase(),
+      toCity: cleanUnitedCity(m[9]),
+      arriveWhen: m[10],
+      arriveClock: m[11]
+    });
+  }
+  if (segments.length) return segments;
+
+  const titleStyle = [
+    ...combined.matchAll(
+      /United Airlines Flight\s+([A-Z]{2})\s*(\d{1,4})\s+([A-Z]{3})\s+to\s+([A-Z]{3})\s+at\s+(\d{1,2}:\d{2}\s*(?:AM|PM)?)\s*-\s*(\d{1,2}:\d{2}\s*(?:AM|PM)?)/gi
+    )
+  ];
+  for (const m of titleStyle) {
+    const loc = combined.match(
+      new RegExp(
+        `Departing\\s+(.+?)\\s+\\(${m[3]}\\s*-\\s*([^)]+)\\)`,
+        "i"
+      )
+    );
+    segments.push({
+      marketingCarrier: m[1].toUpperCase(),
+      flightNumber: m[2],
+      airlineName: inferUnitedAirlineName(combined, m[1]),
+      fromCode: m[3].toUpperCase(),
+      fromCity: loc ? loc[1] : m[3].toUpperCase(),
+      fromAirport: loc ? loc[2] : "",
+      departClock: m[5],
+      toCode: m[4].toUpperCase(),
+      toCity: "",
+      arriveClock: m[6],
+      departWhen: combined.match(
+        /(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat),?\s+[A-Za-z]{3}\s+\d{1,2},?\s+20\d{2}/
+      )?.[0]
+    });
+  }
+  if (segments.length) return segments;
+
+  const loose = [
+    ...combined.matchAll(
+      /\b([A-Z]{2})\s*(\d{2,4})\b(?:\s+(?:operated by|[-–])\s+([^,]+?))?\s+.*?([A-Z]{3}).{0,40}?to.{0,40}?([A-Z]{3})/gi
+    )
+  ];
+  for (const m of loose) {
+    if (!/OS|UA|LH|LX|SN|AC|NH|NZ|TK|TP|SK|LO|AV|CM|OU|MS/.test(m[1]) &&
+        !/united|austrian|lufthansa|swiss/i.test(combined)) {
+      continue;
+    }
+    const times = [
+      ...combined.matchAll(/(\d{1,2}:\d{2}\s*(?:AM|PM))/gi)
+    ].map(x => x[1]);
+    const date =
+      combined.match(
+        /(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday),?\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+20\d{2}/i
+      )?.[0] ||
+      combined.match(
+        /(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat),?\s+[A-Za-z]{3}\s+\d{1,2},?\s+20\d{2}/
+      )?.[0];
+    segments.push({
+      marketingCarrier: m[1].toUpperCase(),
+      flightNumber: m[2],
+      airlineName: normalizeSpaces(m[3] || inferUnitedAirlineName(combined, m[1])),
+      fromCode: m[4].toUpperCase(),
+      toCode: m[5].toUpperCase(),
+      fromCity: cityFromIataHint(combined, m[4]),
+      toCity: cityFromIataHint(combined, m[5]),
+      departWhen: date,
+      arriveWhen: date,
+      departClock: times[0],
+      arriveClock: times[1]
+    });
+  }
+
+  const uniq = [];
+  const seen = new Set();
+  for (const seg of segments) {
+    const key = `${seg.marketingCarrier}${seg.flightNumber}|${seg.fromCode}|${seg.toCode}|${seg.departClock}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    uniq.push(seg);
+  }
+  return uniq;
+}
+
+function inferUnitedAirlineName(text, carrier) {
+  if (/austrian/i.test(text) || carrier === "OS") return "Austrian Airlines";
+  if (/lufthansa/i.test(text) || carrier === "LH") return "Lufthansa";
+  if (/swiss/i.test(text) || carrier === "LX") return "SWISS";
+  return "United Airlines";
+}
+
+function cleanUnitedCity(raw) {
+  return normalizeSpaces(raw || "")
+    .replace(/\s+on\s+(Sun|Mon|Tue|Wed|Thu|Fri|Sat).*$/i, "")
+    .replace(/\s+\(.*$/, "");
+}
+
+function cityFromIataHint(text, code) {
+  const re = new RegExp(
+    `([A-Za-z .'-]+?,\\s*[A-Z]{2})\\s*\\(${code}(?:\\s*-\\s*[^)]+)?\\)|${code}\\s*-\\s*([A-Za-z .'-]+)`,
+    "i"
+  );
+  const m = text.match(re);
+  return normalizeSpaces(m?.[1] || m?.[2] || "");
+}
+
+function formatUnitedClock(clock, date) {
+  const raw = normalizeSpaces(clock || "");
+  const m = raw.match(/(\d{1,2}):(\d{2})\s*([AP]M)?/i);
+  if (m) {
+    let hour = Number(m[1]);
+    const min = m[2];
+    let ap = (m[3] || "").toUpperCase();
+    if (!ap && date) ap = date.getHours() >= 12 ? "PM" : "AM";
+    if (!ap) ap = hour >= 12 ? "PM" : "AM";
+    if (hour <= 12 && ap && date) {
+      hour = date.getHours();
+    }
+    if (hour > 12) {
+      return `${hour}:${min} ${ap || (hour >= 12 ? "PM" : "AM")}`;
+    }
+    if (hour === 12) return `12:${min} ${ap || "PM"}`;
+    // Keep United's 24h+AM/PM style when we know the 24h hour
+    if (date) {
+      const h24 = date.getHours();
+      return `${h24}:${min} ${h24 >= 12 ? "PM" : "AM"}`;
+    }
+    return `${hour}:${min} ${ap}`;
+  }
+  if (date) {
+    const h = date.getHours();
+    const min = String(date.getMinutes()).padStart(2, "0");
+    return `${h}:${min} ${h >= 12 ? "PM" : "AM"}`;
+  }
+  return raw;
+}
+
+function formatUnitedDescDate(date) {
+  if (!date || isNaN(date.getTime())) return "";
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const months = [
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec"
+  ];
+  return `${days[date.getDay()]}, ${months[date.getMonth()]} ${String(
+    date.getDate()
+  ).padStart(2, "0")} ${date.getFullYear()}`;
+}
+
+function parseUnitedWhen(dateText, clock, yearHint) {
+  const datePart = normalizeSpaces(dateText || "");
+  const timePart = normalizeSpaces(clock || "");
+  if (!datePart && !timePart) return null;
+  let time = timePart;
+  const hm = time.match(/(\d{1,2}):(\d{2})(?:\s*([AP]M))?/i);
+  if (hm && Number(hm[1]) > 12) {
+    time = `${hm[1]}:${hm[2]}`;
+  }
+  return (
+    parseDateTime(datePart && time ? `${datePart} ${time}` : datePart || time, yearHint) ||
+    parseDateTime(time ? `${datePart}, ${time}` : datePart, yearHint)
+  );
+}
+
+function buildUnitedCalendarEvent(flight) {
+  const yearHint =
+    extractYear(flight.departWhen || "") || extractYear(flight.arriveWhen || "") || null;
+  const start =
+    parseUnitedWhen(flight.departWhen, flight.departClock, yearHint) ||
+    parseUnitedWhen(flight.arriveWhen, flight.departClock, yearHint);
+  const end =
+    parseUnitedWhen(flight.arriveWhen || flight.departWhen, flight.arriveClock, yearHint) ||
+    (start ? new Date(start.getTime() + 2 * 60 * 60 * 1000) : null);
+
+  if (start && end && end.getTime() <= start.getTime()) {
+    end.setTime(end.getTime() + 24 * 60 * 60 * 1000);
+  }
+
+  const depClock = formatUnitedClock(flight.departClock, start);
+  const arrClock = formatUnitedClock(flight.arriveClock, end);
+  const flightId = `${flight.marketingCarrier} ${flight.flightNumber}`;
+  const airline = flight.airlineName || "United Airlines";
+  const fromCity = flight.fromCity || flight.fromCode;
+  const toCity = flight.toCity || flight.toCode;
+  const fromAirport = flight.fromAirport ? ` - ${flight.fromAirport}` : "";
+  const location = flight.location
+    ? flight.location
+    : `Departing ${fromCity}${flight.fromCode ? ` (${flight.fromCode}${fromAirport})` : ""}`;
+
+  const depDateLabel =
+    formatUnitedDescDate(start) || normalizeSpaces(flight.departWhen || "");
+  const arrDateLabel =
+    formatUnitedDescDate(end) || normalizeSpaces(flight.arriveWhen || depDateLabel);
+
+  const details = [
+    "United Airlines Flight Information calendar attachment. Drag and drop the file to your calendar.",
+    "",
+    flight.confirmation ? `Confirmation number: ${flight.confirmation}` : null,
+    flight.manageUrl ? "View trip details" : null,
+    flight.manageUrl || null,
+    "",
+    `Flight: ${flightId} ${airline}`,
+    `Depart: ${flight.fromCode}${fromCity && fromCity !== flight.fromCode ? ` - ${fromCity}` : ""} on ${depDateLabel} at ${depClock}`,
+    `Arrive: ${flight.toCode}${toCity && toCity !== flight.toCode ? ` - ${toCity}` : ""} on ${arrDateLabel} at ${arrClock}`,
+    `Fare class: ${flight.fareClass || "Economy"}`,
+    `Meal: ${flight.meal || "Check with operating airline"}`,
+    flight.travelers ? `Travelers: ${flight.travelers}` : null,
+    "",
+    "This information is subject to change. Sign in to your MileagePlus account at united.com to view your up-to-date itinerary.",
+    "",
+    "_______________________________",
+    "Check in with United beginning 24 hours before your flight:",
+    flight.checkInUrl || ""
+  ]
+    .filter(line => line !== null)
+    .join("\n");
+
+  return {
+    title: `United Airlines Flight ${flightId} ${flight.fromCode} to ${flight.toCode} at ${depClock} - ${arrClock} (local time)`,
+    location,
+    details,
+    start,
+    end,
+    dateStamp:
+      start && end ? `${formatForGCal(start)}/${formatForGCal(end)}` : null
+  };
 }
 
 /**
