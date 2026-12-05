@@ -138,20 +138,17 @@ function parseAmtrakReservationSegment(segment, reservation) {
   const number = normalizeSpaces(reservation.querySelector(".reservation")?.textContent || "")
     .match(/^Reservation(?: number)?\s*[:#-]?\s*([A-Z0-9]+)$/i)?.[1];
   return {
-    title: `j / (amtrak) ${from} to ${to}`,
-    calendarId: AMTRAK_CALENDAR_ID,
+    title: `${from} to ${to}`,
+    amtrak: true,
+    train,
     start,
     end,
-    timeZone: AMTRAK_STATIONS[fromCode] && AMTRAK_STATIONS[toCode]
-      ? "America/New_York"
-      : undefined,
     location: `${from} → ${to}`,
     details: [
       `When: ${formatSmartWhenLine(start, end)}`,
       `Departs: ${from} • Departs at ${clocks[0]}`,
       `Arrives: ${to} • Arrives at ${clocks[1]}`,
-      number && `Reservation number: ${number}`,
-      train && `Train: ${train}`
+      number && `Reservation number: ${number}`
     ].filter(Boolean).join("\n")
   };
 }
@@ -261,10 +258,10 @@ function parseAmtrakReceiptTrips(body) {
       );
       if (!depMatch) return;
 
-      const trainEl =
-        trainInfoEls[i] ||
-        depEl.parentElement?.querySelector("[class*='ChangeSummaryTrainInfo']") ||
-        null;
+      const localTrainInfo = depEl.parentElement?.querySelectorAll("[class*='ChangeSummaryTrainInfo']");
+      const trainEl = localTrainInfo?.length === 1
+        ? localTrainInfo[0]
+        : trainInfoEls.length === departEls.length ? trainInfoEls[i] : null;
       const route =
         (trainEl && parseTrainInfoRoute(trainEl.textContent)) ||
         fallbackRoute;
@@ -272,7 +269,8 @@ function parseAmtrakReceiptTrips(body) {
       segments.push({
         time: depMatch[1].replace(/\s+/g, " ").trim(),
         date: depMatch[2].replace(/\s+/g, " ").trim(),
-        route
+        route,
+        train: (trainEl && extractTrainNumber(trainEl.textContent, true)) || route?.train
       });
     });
   }
@@ -289,6 +287,10 @@ function parseAmtrakReceiptTrips(body) {
         route: fallbackRoute
       });
     }
+  }
+
+  if (segments.length === 1 && !segments[0].train) {
+    segments[0].train = extractTrainNumber(text);
   }
 
   for (const seg of segments) {
@@ -321,15 +323,31 @@ function parseAmtrakReceiptTrips(body) {
 
     trips.push({
       title,
+      amtrak: true,
       start,
       end,
       location: fromShort && toShort ? `${fromShort} → ${toShort}` : "",
       details,
-      whenLine
+      whenLine,
+      train: seg.train
     });
   }
 
   return trips;
+}
+
+function extractTrainNumber(text, trainField = false) {
+  const cleaned = normalizeSpaces(text || "");
+  const numbers = new Set(
+    Array.from(cleaned.matchAll(/\btrain\s*(?:(?:number|no\.?)\s*)?[:,#-]?\s*(\d{1,4})\b/gi),
+      match => match[1])
+  );
+  if (trainField) {
+    const number = cleaned.match(/^(\d{1,4})(?=\s|:|$)/)?.[1];
+    if (number) numbers.add(number);
+  }
+  if (numbers.size === 1) return [...numbers][0];
+  return null;
 }
 
 /** "153: Newark, NJ - Penn Station to Washington, DC - Union Station (One-Way)" */
@@ -472,6 +490,7 @@ async function handleAddToCalendar(card) {
   const title = extractTitle(card);
   const inferredYear = inferYearFromEmailContext(card);
   const details = extractDetails(card);
+  const event = { title, details };
 
   let start;
   let end;
@@ -520,9 +539,17 @@ async function handleAddToCalendar(card) {
       getFieldValue(card, "Arrives") ||
       titleCities?.to;
     location = [depCity, arrCity].filter(Boolean).join(" → ");
+
+    Object.assign(event, extractEmailTrainInfo(card, depCity, arrCity, departureText));
+    if (event.amtrak && depCity && arrCity) {
+      const from = shortCity(depCity);
+      const to = shortCity(arrCity);
+      event.title = `${from} to ${to}`;
+      location = `${from} → ${to}`;
+    }
   }
 
-  openGoogleCalendarEvent({ title, start, end, location, details });
+  openGoogleCalendarEvent({ ...event, start, end, location });
 }
 
 function extractHotelStay(card, inferredYear) {
@@ -777,8 +804,35 @@ function extractTravelDetails(card) {
     const value = getFieldValue(card, label);
     if (value) lines.push(`${label}: ${value}`);
   });
-
   return lines.join("\n");
+}
+
+function extractEmailTrainInfo(card, from, to, departure) {
+  const root = getCardRoot(card);
+  const trainField =
+    extractAriaField(card, "Train number") ||
+    extractAriaField(card, "Train,") ||
+    getFieldValue(card, "Train number") ||
+    getFieldValue(card, "Train");
+  const cardTrain = extractTrainNumber(trainField, true) || extractTrainNumber(root.textContent);
+  const thread = getThreadRoot(card);
+  let amtrak = /\bamtrak\b/i.test(root.textContent || "") ||
+    Boolean(thread.querySelector('[email$="@amtrak.com"], [email$=".amtrak.com"]'));
+  if (amtrak && cardTrain) return { amtrak, train: cardTrain };
+
+  const location = from && to ? `${shortCity(from)} → ${shortCity(to)}`.toLowerCase() : "";
+  const trains = new Set();
+  for (const body of thread.querySelectorAll(".a3s")) {
+    if (!isAmtrakReceiptBody(body)) continue;
+    for (const trip of parseAmtrakReceiptTrips(body)) {
+      if (!location || trip.location.toLowerCase() !== location) continue;
+      const start = parseDateTime(departure, trip.start.getFullYear());
+      if (start?.getTime() !== trip.start.getTime()) continue;
+      amtrak = true;
+      if (trip.train) trains.add(trip.train);
+    }
+  }
+  return { amtrak, train: cardTrain || (trains.size === 1 ? [...trains][0] : null) };
 }
 
 function getFieldValue(card, labelText) {
@@ -870,11 +924,12 @@ function openGoogleCalendarEvent({
   allDay,
   dateStamp,
   timeZone,
-  calendarId
+  amtrak,
+  train
 }) {
   const url = new URL("https://calendar.google.com/calendar/render");
   url.searchParams.set("action", "TEMPLATE");
-  url.searchParams.set("text", title);
+  url.searchParams.set("text", amtrak ? `j / (amtrak) ${title}` : title);
 
   if (dateStamp) {
     url.searchParams.set("dates", dateStamp);
@@ -893,10 +948,21 @@ function openGoogleCalendarEvent({
     );
   }
 
+  if (amtrak) {
+    url.searchParams.set("src", AMTRAK_CALENDAR_ID);
+    const stations = Object.values(AMTRAK_STATIONS);
+    const route = location?.split(" → ");
+    if (route?.length === 2 && route.every(station => stations.includes(station))) {
+      timeZone = "America/New_York";
+    }
+  }
   if (timeZone) url.searchParams.set("ctz", timeZone);
-  if (calendarId) url.searchParams.set("src", calendarId);
   if (location) url.searchParams.set("location", location);
-  if (details) url.searchParams.set("details", details);
+  const description = [
+    amtrak ? details?.replace(/[\u00a0\u202f]/g, " ") : details,
+    train && `Train: ${train}`
+  ].filter(Boolean).join("\n");
+  if (description) url.searchParams.set("details", description);
 
   chrome.runtime.sendMessage({
     type: "open-calendar-event",
