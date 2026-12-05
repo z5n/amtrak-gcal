@@ -2,15 +2,18 @@
     "manifest_version": 3,
     "name": "Gmail Travel → Google Calendar",
     "version": "1.2.0",
-    "description": "Adds a one-click button to Gmail travel cards to create Google Calendar events.",
+    "description": "Adds Google Calendar buttons to Gmail travel cards and Amtrak reservations.",
     "permissions": [],
+    "background": {
+      "service_worker": "background.js"
+    },
     "host_permissions": [
       "https://mail.google.com/*",
       "https://calendar.google.com/*"
     ],
     "content_scripts": [
       {
-        "matches": ["https://mail.google.com/*"],
+        "matches": ["https://mail.google.com/*", "https://*.amtrak.com/*"],
         "js": ["content.js"],
         "run_at": "document_idle"
       }

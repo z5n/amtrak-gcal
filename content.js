@@ -25,6 +25,11 @@ function startScanner() {
 }
 
 function scanForTravelCards() {
+  if (location.hostname === "amtrak.com" || location.hostname.endsWith(".amtrak.com")) {
+    scanForAmtrakReservations();
+    return;
+  }
+
   const cards = findCandidateCards();
   if (cards.length) log("found cards", cards.length);
 
@@ -75,6 +80,102 @@ function createAddButton(onClick, label) {
     onClick();
   });
   return btn;
+}
+
+const AMTRAK_STATIONS = {
+  NWK: "Newark NJ",
+  WAS: "Washington DC"
+};
+const AMTRAK_CALENDAR_ID =
+  "5e553e24f750dcbd1b518804803f7124a93c85f0a584b47dfd635a5c35a623c3@group.calendar.google.com";
+
+function scanForAmtrakReservations() {
+  const reservations = document.querySelectorAll("app-found-trip-details");
+  for (const reservation of reservations) {
+    for (const segment of reservation.querySelectorAll("app-found-trip-journey-details .train-segment")) {
+      if (segment.querySelector("." + BUTTON_CLASS)) continue;
+
+      const readEvent = () => parseAmtrakReservationSegment(segment, reservation);
+      if (!readEvent()) continue;
+
+      // Outside the accordion toggle and its hidden panel.
+      segment.appendChild(createAddButton(() => {
+        const event = readEvent();
+        if (event) openGoogleCalendarEvent(event);
+      }));
+    }
+  }
+}
+
+function parseAmtrakReservationSegment(segment, reservation) {
+  const header = segment.querySelector("button[aria-controls]");
+  const panelId = header?.getAttribute("aria-controls");
+  const panel = panelId && document.getElementById(panelId);
+  if (!panel || !segment.contains(panel)) return null;
+
+  const [fromCode, toCode] = Array.from(
+    header.querySelectorAll(".station-code"), station => station.textContent.trim()
+  );
+  const date = normalizeSpaces(header.querySelector(".date")?.textContent || "");
+  const clocks = Array.from(panel.querySelectorAll(".big-time-text"), time => {
+    const match = normalizeSpaces(time.textContent).match(/^(\d{1,2}:\d{2})\s*([ap])m?$/i);
+    return match && `${match[1]} ${match[2].toUpperCase()}M`;
+  });
+  if (!fromCode || !toCode || clocks.length !== 2 || clocks.some(clock => !clock)) {
+    return null;
+  }
+
+  const year = inferAmtrakReservationYear(date);
+  if (!year) return null;
+  const start = parseDateTime(`${date}, ${clocks[0]}`, year);
+  const end = parseDateTime(`${date}, ${clocks[1]}`, year);
+  if (!start || !end) return null;
+  if (end <= start) end.setDate(end.getDate() + 1);
+
+  const from = AMTRAK_STATIONS[fromCode] || fromCode;
+  const to = AMTRAK_STATIONS[toCode] || toCode;
+  const train = normalizeSpaces(panel.querySelector("h4.train-info")?.textContent || "");
+  const number = normalizeSpaces(reservation.querySelector(".reservation")?.textContent || "")
+    .match(/^Reservation(?: number)?\s*[:#-]?\s*([A-Z0-9]+)$/i)?.[1];
+  return {
+    title: `j / (amtrak) ${from} to ${to}`,
+    calendarId: AMTRAK_CALENDAR_ID,
+    start,
+    end,
+    timeZone: AMTRAK_STATIONS[fromCode] && AMTRAK_STATIONS[toCode]
+      ? "America/New_York"
+      : undefined,
+    location: `${from} → ${to}`,
+    details: [
+      `When: ${formatSmartWhenLine(start, end)}`,
+      `Departs: ${from} • Departs at ${clocks[0]}`,
+      `Arrives: ${to} • Arrives at ${clocks[1]}`,
+      number && `Reservation number: ${number}`,
+      train && `Train: ${train}`
+    ].filter(Boolean).join("\n")
+  };
+}
+
+function inferAmtrakReservationYear(date) {
+  const explicitYear = extractYear(date);
+  if (explicitYear) return explicitYear;
+
+  // The trip header omits the year, but includes the weekday.
+  const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const weekday = date.match(/^([A-Za-z]{3}),/)?.[1];
+  if (!weekday) return null;
+
+  const today = new Date();
+  const currentYear = today.getFullYear();
+  let closest = null;
+  for (let year = currentYear - 6; year <= currentYear + 6; year++) {
+    const candidate = parseDateTime(date, year);
+    if (!candidate || days[candidate.getDay()] !== weekday) continue;
+    if (!closest || Math.abs(candidate - today) < Math.abs(closest - today)) {
+      closest = candidate;
+    }
+  }
+  return closest?.getFullYear();
 }
 
 function scanForAmtrakReceipts() {
@@ -768,7 +869,8 @@ function openGoogleCalendarEvent({
   details,
   allDay,
   dateStamp,
-  timeZone
+  timeZone,
+  calendarId
 }) {
   const url = new URL("https://calendar.google.com/calendar/render");
   url.searchParams.set("action", "TEMPLATE");
@@ -792,10 +894,14 @@ function openGoogleCalendarEvent({
   }
 
   if (timeZone) url.searchParams.set("ctz", timeZone);
+  if (calendarId) url.searchParams.set("src", calendarId);
   if (location) url.searchParams.set("location", location);
   if (details) url.searchParams.set("details", details);
 
-  window.open(url.toString(), "_blank", "noopener");
+  chrome.runtime.sendMessage({
+    type: "open-calendar-event",
+    query: url.search
+  }).catch(error => console.warn(LOG_PREFIX, "Could not request calendar tab", error));
 }
 
 function getThreadRoot(el) {
